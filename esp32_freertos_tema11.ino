@@ -1,5 +1,8 @@
 #include <Arduino.h>
 #include <DHT.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 
 // =====================
 // MAPEAMENTO DE PINOS
@@ -9,6 +12,12 @@
 #define PINO_BOTAO      13
 #define PINO_LED_VERDE  12
 #define PINO_LED_VERM   14
+
+// Display OLED I2C (SDA = GPIO 21, SCL = GPIO 22 - pinos padrão do ESP32)
+#define LARGURA_OLED    128
+#define ALTURA_OLED     64
+#define ENDERECO_OLED   0x3C   // se não acender, teste 0x3D
+Adafruit_SSD1306 oled(LARGURA_OLED, ALTURA_OLED, &Wire, -1);
 
 #define TIPO_DHT        DHT11
 DHT dht(PINO_DHT, TIPO_DHT);
@@ -26,6 +35,11 @@ typedef struct {
 QueueHandle_t filaSensor;             // Fila para comunicação Produtor -> Consumidor
 SemaphoreHandle_t semaforoEmergencia; // Semáforo binário disparado pela ISR do botão
 SemaphoreHandle_t mutexSerial;        // Mutex para evitar mistura de texto na Serial
+SemaphoreHandle_t mutexDisplay;       // Mutex: só uma task por vez usa o barramento I2C
+
+DadosSensor_t ultimoDado;             // Última leitura (para restaurar a tela após o alerta)
+volatile bool temDado = false;
+volatile bool emAlerta = false;       // Enquanto true, a Consumidora não sobrescreve a tela
 
 // Debounce via software para o botão físico
 volatile uint32_t ultimoTempoInterrupcao = 0;
@@ -54,6 +68,42 @@ void printSeguro(const String &mensagem) {
   if (xSemaphoreTake(mutexSerial, portMAX_DELAY) == pdTRUE) {
     Serial.println(mensagem);
     xSemaphoreGive(mutexSerial);
+  }
+}
+
+// Mostra temperatura e umidade no OLED
+void mostrarLeitura(const DadosSensor_t &d) {
+  if (xSemaphoreTake(mutexDisplay, portMAX_DELAY) == pdTRUE) {
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
+    oled.setTextSize(1);
+    oled.setCursor(0, 0);
+    oled.print("Leitura #"); oled.print(d.leituraId);
+    oled.setTextSize(2);
+    oled.setCursor(0, 20);
+    oled.print(d.temperatura, 1); oled.print(" C");
+    oled.setCursor(0, 44);
+    oled.print(d.umidade, 0); oled.print(" %");
+    oled.display();
+    xSemaphoreGive(mutexDisplay);
+  }
+}
+
+// Mostra o alerta de emergência no OLED
+void mostrarAlerta() {
+  if (xSemaphoreTake(mutexDisplay, portMAX_DELAY) == pdTRUE) {
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
+    oled.setTextSize(2);
+    oled.setCursor(0, 8);
+    oled.print("ALERTA!");
+    oled.setTextSize(1);
+    oled.setCursor(0, 36);
+    oled.print("Botao acionado");
+    oled.setCursor(0, 48);
+    oled.print("Task prio 3 ativa");
+    oled.display();
+    xSemaphoreGive(mutexDisplay);
   }
 }
 
@@ -105,6 +155,10 @@ void taskConsumidora(void *pvParameters) {
                       " | Temp: " + String(dadoRecebido.temperatura, 1) + " C" +
                       " | Umid: " + String(dadoRecebido.umidade, 1) + " %";
       printSeguro(logMsg);
+
+      ultimoDado = dadoRecebido;
+      temDado = true;
+      if (!emAlerta) mostrarLeitura(dadoRecebido);   // atualiza a tela
     }
   }
 }
@@ -119,12 +173,16 @@ void taskEmergencia(void *pvParameters) {
     if (xSemaphoreTake(semaforoEmergencia, portMAX_DELAY) == pdTRUE) {
       digitalWrite(PINO_LED_VERDE, LOW);
       digitalWrite(PINO_LED_VERM, HIGH);
+      emAlerta = true;
+      mostrarAlerta();
 
       printSeguro("\n>>> [ALERTA - TASK EMERGENCIA - PRIO 3] BOTAO ACIONADO! PREEMPÇÃO EXECUTADA! <<<\n");
 
       // Mantém o LED Vermelho aceso por 1,5 segundo simulando tratamento crítico
       vTaskDelay(pdMS_TO_TICKS(1500));
       digitalWrite(PINO_LED_VERM, LOW);
+      emAlerta = false;
+      if (temDado) mostrarLeitura(ultimoDado);       // volta a mostrar a temperatura
     }
   }
 }
@@ -145,10 +203,23 @@ void setup() {
 
   dht.begin();
 
+  Wire.begin(21, 22);                                // SDA, SCL
+  if (!oled.begin(SSD1306_SWITCHCAPVCC, ENDERECO_OLED)) {
+    Serial.println("Falha ao iniciar o OLED! Verifique os fios e o endereco I2C.");
+  } else {
+    oled.clearDisplay();
+    oled.setTextColor(SSD1306_WHITE);
+    oled.setTextSize(1);
+    oled.setCursor(0, 0);
+    oled.print("FreeRTOS iniciado");
+    oled.display();
+  }
+
   // Criação dos mecanismos de sincronização e IPC do FreeRTOS
   filaSensor = xQueueCreate(5, sizeof(DadosSensor_t));
   semaforoEmergencia = xSemaphoreCreateBinary();
   mutexSerial = xSemaphoreCreateMutex();
+  mutexDisplay = xSemaphoreCreateMutex();
 
   // Configura interrupção na borda de descida (HIGH -> LOW ao apertar o botão)
   attachInterrupt(digitalPinToInterrupt(PINO_BOTAO), isrBotaoEmergencia, FALLING);
